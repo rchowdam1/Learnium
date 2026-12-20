@@ -9,6 +9,8 @@ langchain-text-splitters
 chromadb
 pdfplumber
 python-pptx
+python-docx
+pypdfium2
 pydantic
 openai
 tiktoken

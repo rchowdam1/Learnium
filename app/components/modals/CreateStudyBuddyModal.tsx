@@ -153,9 +153,25 @@ export default function CreateStudyBuddyModal({
 
       console.log(data);
 
-      if (data.status == "success") {
+      if (data.status === "success") {
         setIsLoading(false);
         toast.success("Study buddy has been successfully created");
+      } else if (data.status === "partial") {
+        // some files were indexed, others were not
+        setIsLoading(false);
+        const failedFiles = (data.files ?? [])
+          .filter((fileInfo: { status: string }) => fileInfo.status !== "indexed")
+          .map((fileInfo: { filename: string }) => fileInfo.filename);
+        // react-hot-toast's default handler renders a neutral/info toast
+        toast(
+          `Study buddy created, but these files could not be indexed: ${failedFiles.join(", ")}`,
+        );
+      } else {
+        // no files could be indexed
+        setIsLoading(false);
+        toast.error(
+          "None of the uploaded files could be indexed. Please check the file types and try again.",
+        );
       }
 
       // resume 1/3 creating the buddy works successfully in supabase and RAG
@@ -246,10 +262,11 @@ export default function CreateStudyBuddyModal({
             </div>
 
             <div className="flex flex-col gap-1 md:col-span-2 items-center text-center">
-              <label>Upload files (.pdf or .pptx, max 4)</label>
+              <label>Upload files (.pdf, .pptx, .docx, .txt, or .md, max 4)</label>
               <input
                 type="file"
                 multiple
+                accept=".pdf,.pptx,.docx,.txt,.md"
                 onChange={handleFileUpload}
                 className="file:cursor-pointer text-sm text-stone-500 file:mr-5 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-red-50 file:text-blue-700 file:hover:file:bg-blue-100"
               />

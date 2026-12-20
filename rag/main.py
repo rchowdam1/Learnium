@@ -1,5 +1,6 @@
 import os
 import io
+import base64
 from pathlib import Path
 import sys
 from urllib import request
@@ -11,6 +12,8 @@ from langchain_core.prompts import ChatPromptTemplate
 
 import pdfplumber
 from pptx import Presentation
+from docx import Document
+import pypdfium2 as pdfium
 from typing import List
 from fastapi import FastAPI, Form, File, UploadFile, Body, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,6 +36,13 @@ openai_api_key = os.getenv("OPENAI_API_KEY")
 if not openai_api_key:
     print("OPENAI_API_KEY is not accessible from this file.")
     sys.exit(1)
+
+# OCR fallback settings for scanned/image-only PDFs (no embedded text layer)
+OCR_MODEL = "gpt-4o-mini"
+MAX_OCR_PAGES = 10
+
+# model used only by the OCR fallback (picks up OPENAI_API_KEY from the environment)
+ocr_model = ChatOpenAI(model_name=OCR_MODEL)
 
 
 app = FastAPI()
@@ -99,6 +109,93 @@ def extract_text_from_pptx(file_bytes):
     return text_content
 
 
+# extract text from a docx (paragraphs + tables)
+def extract_text_from_docx(file_bytes):
+    text_content = ""
+    document = Document(io.BytesIO(file_bytes))
+
+    for paragraph in document.paragraphs:
+        if paragraph.text.strip():
+            text_content += paragraph.text + "\n"
+
+    # tables are not covered by document.paragraphs, so iterate them explicitly
+    for table in document.tables:
+        for row in table.rows:
+            cells = [cell.text.strip() for cell in row.cells]
+            line = " | ".join(cell for cell in cells if cell)
+            if line:
+                text_content += line + "\n"
+
+    return text_content
+
+
+# extract text from plain-text files (.txt, .md)
+def extract_text_from_plain(file_bytes):
+    return file_bytes.decode("utf-8", errors="replace")
+
+
+# OCR fallback: render PDF pages to images and transcribe them with OpenAI vision.
+# Used for scanned/image-only PDFs that have no embedded text layer.
+def ocr_pdf_pages(file_bytes, max_pages=MAX_OCR_PAGES):
+    pdf = pdfium.PdfDocument(io.BytesIO(file_bytes))
+    text_parts = []
+
+    try:
+        page_count = min(len(pdf), max_pages)
+        for page_index in range(page_count):
+            pil_image = pdf[page_index].render(scale=2).to_pil()
+
+            buffer = io.BytesIO()
+            pil_image.save(buffer, format="PNG")
+            image_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Transcribe all visible text on this scanned document page, preserving the original structure and order. If the page contains no readable text, return an empty string.",
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{image_b64}"},
+                        },
+                    ],
+                }
+            ]
+
+            page_text = ocr_model.invoke(messages).content or ""
+            if page_text.strip():
+                text_parts.append(page_text)
+    finally:
+        pdf.close()
+
+    return "\n".join(text_parts)
+
+
+# extract text from a pdf, falling back to OCR when no embedded text is found
+def extract_text_from_pdf_with_fallback(file_bytes):
+    text_content = extract_text_from_pdf(file_bytes)
+
+    if text_content.strip():
+        return text_content
+
+    print("PDF has no embedded text layer; attempting OCR fallback")
+    return ocr_pdf_pages(file_bytes)
+
+
+# map file extension -> extractor; add new supported formats here
+TEXT_EXTRACTORS = {
+    ".pdf": extract_text_from_pdf_with_fallback,
+    ".pptx": extract_text_from_pptx,
+    ".docx": extract_text_from_docx,
+    ".txt": extract_text_from_plain,
+    ".md": extract_text_from_plain,
+}
+
+SUPPORTED_EXTENSIONS = ", ".join(sorted(TEXT_EXTRACTORS.keys()))
+
 
 @app.post("/api/create-study-buddy")
 async def create_study_buddy(
@@ -110,55 +207,85 @@ async def create_study_buddy(
 ):
     print(f"The received buddyId is {buddyId}")
     total_chunks = 0
+    file_results = []
 
-    status = "success"
-    
     # chunk each file instead of the entire text to preserve context
     for file in files:
+        filename = file.filename
+        extension = os.path.splitext(filename)[1].lower()
+        extractor = TEXT_EXTRACTORS.get(extension)
+
+        # unsupported formats are reported instead of being silently skipped
+        if extractor is None:
+            file_results.append({
+                "filename": filename,
+                "status": "unsupported",
+                "chunks": 0,
+                "reason": f"Unsupported file type '{extension}'. Supported types: {SUPPORTED_EXTENSIONS}",
+            })
+            continue
+
         try:
             file_bytes = await file.read()
+            print(f"Indexing {filename} ({extension})")
 
-            filename = file.filename.lower()
+            file_content = extractor(file_bytes)
 
-            file_content = ""
-
-            if filename.endswith(".pdf"):
-                print(f"{filename} is a pdf file")
-                file_content = extract_text_from_pdf(file_bytes)
-
-            if filename.endswith(".pptx"):
-                print(f"{filename} is a pptx file")
-                file_content = extract_text_from_pptx(file_bytes)
-
-            
-            if not file_content:
+            if not file_content or not file_content.strip():
+                file_results.append({
+                    "filename": filename,
+                    "status": "failed",
+                    "chunks": 0,
+                    "reason": "No extractable text found in this file",
+                })
                 continue
 
             # split file_content into chunks
             chunks = text_splitter.split_text(file_content)
 
             # create metadata
-            metadata = [{"buddy_id": buddyId, "chunk_index": i} for i, _ in enumerate(chunks)] # make sure that the length of chunks is the same as the length of the metadata
-            
+            metadata = [{"buddy_id": buddyId, "chunk_index": i} for i in range(len(chunks))] # make sure that the length of chunks is the same as the length of the metadata
 
             # add to the vector database
             if chunks:
-                print(f"The metadata attached to each chunk is {metadata[0]}")
                 vector_store.add_texts(texts=chunks, metadatas=metadata)
                 total_chunks += len(chunks)
+                file_results.append({
+                    "filename": filename,
+                    "status": "indexed",
+                    "chunks": len(chunks),
+                })
+            else:
+                file_results.append({
+                    "filename": filename,
+                    "status": "failed",
+                    "chunks": 0,
+                    "reason": "File produced no chunks",
+                })
 
-        
         except Exception as e:
-            print(f"Error processing {file.filename}", e)
-            status = "error"
+            print(f"Error processing {filename}", e)
+            file_results.append({
+                "filename": filename,
+                "status": "failed",
+                "chunks": 0,
+                "reason": str(e),
+            })
 
-    
+    indexed_count = sum(1 for result in file_results if result["status"] == "indexed")
 
+    if not files or indexed_count == 0:
+        status = "error"
+    elif indexed_count == len(files):
+        status = "success"
+    else:
+        status = "partial"
 
     return {
-        "status": status, 
-        "buddy_id": buddyId, 
-        "chunks_count": total_chunks
+        "status": status,
+        "buddy_id": buddyId,
+        "chunks_count": total_chunks,
+        "files": file_results,
     }
 
 
