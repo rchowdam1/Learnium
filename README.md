@@ -13,8 +13,8 @@ Learnium is an AI-powered microlearning and study assistant web application. It 
   - Sequential lesson progression (`LessonChain`), auto-saved quiz scores, answer review, and set completion tracking.
 
 - **AI Study Buddies (RAG Document Chat)**
-  - Upload up to 4 `.pdf` or `.pptx` files to build a custom Study Buddy.
-  - A dedicated Python FastAPI service (`rag/`) extracts document text (`pdfplumber`, `python-pptx`), splits it into overlapping chunks, embeds chunks via OpenAI Embeddings, and stores them in a persistent ChromaDB vector store scoped per Study Buddy.
+  - Upload up to 4 `.pdf`, `.pptx`, `.docx`, `.txt`, or `.md` files to build a custom Study Buddy. Scanned/image-only PDFs are transcribed automatically via an OCR fallback.
+  - A dedicated Python FastAPI service (`rag/`) extracts document text (`pdfplumber`, `python-pptx`, `python-docx`, plain-text decoding, plus OpenAI-vision OCR for scanned PDFs), splits it into overlapping chunks, embeds chunks via OpenAI Embeddings, and stores them in a persistent ChromaDB vector store scoped per Study Buddy. The ingestion endpoint reports per-file status (`indexed` / `failed` / `unsupported`) so unsupported or unreadable files are surfaced instead of silently dropped.
   - Context-aware Q&A powered by LangChain + `gpt-4`, accelerated by **Redis LangCache** semantic caching (`rag/scache.py`) to return cached answers for semantically similar questions.
   - Persistent conversation history and daily chat quota tracking in Supabase.
 
@@ -41,7 +41,7 @@ Learnium is an AI-powered microlearning and study assistant web application. It 
 | **Web App** | Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS v4, SWR, Zod, Lucide React, React Hot Toast |
 | **Auth & Database** | Supabase (`@supabase/supabase-js`, `@supabase/ssr`) |
 | **AI & Microlearning** | OpenAI API (`gpt-4o`, structured outputs via `zodTextFormat`) |
-| **RAG Microservice** | Python, FastAPI, Uvicorn, LangChain, OpenAI Embeddings, `gpt-4`, ChromaDB, `pdfplumber`, `python-pptx` |
+| **RAG Microservice** | Python, FastAPI, Uvicorn, LangChain, OpenAI Embeddings, `gpt-4`, ChromaDB, `pdfplumber`, `python-pptx`, `python-docx`, `pypdfium2` (OCR fallback) |
 | **Semantic Caching** | Redis LangCache (`langcache`) |
 | **Payments** | Stripe Checkout, Billing Portal, and Webhooks |
 | **CI** | GitHub Actions (`.github/workflows/webpack.yml`) building across Node.js 18, 20, and 22 |
@@ -180,5 +180,5 @@ The RAG API runs on [http://localhost:8000](http://localhost:8000) and persists 
 - **Profile & Billing**: `GET /api/get-profile-data`, `GET /api/get-username`, `GET /api/get-subscription-status`, `POST /api/checkout`, `POST /api/customer-portal`, `POST /api/webhook`
 
 ### Python FastAPI RAG Service (`http://localhost:8000`)
-- `POST /api/create-study-buddy` — Extracts text from uploaded `.pdf`/`.pptx` files, chunks, embeds, and indexes into ChromaDB.
+- `POST /api/create-study-buddy` — Extracts text from uploaded `.pdf`/`.pptx`/`.docx`/`.txt`/`.md` files (scanned PDFs fall back to OCR), chunks, embeds, and indexes into ChromaDB. Returns per-file indexing status.
 - `POST /api/chat` — Checks Redis LangCache for a semantic hit; on a miss, retrieves top-3 chunks from ChromaDB, queries `gpt-4`, and caches the response.
